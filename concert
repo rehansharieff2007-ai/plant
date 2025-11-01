@@ -1,0 +1,221 @@
+// ESP32 Concert Lights & Effects Controller (MQTT + NeoPixel)
+// - Controls WS2812 LED strip
+// - Controls two relays (e.g., fog machine trigger, confetti blower low-voltage trigger)
+// - Subscribes to MQTT topics for modes, brightness, pattern, music sync beats
+// NOTE: DO NOT USE THIS TO CONTROL FIREWORKS OR HAZARDOUS LASERS
+
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <Adafruit_NeoPixel.h>
+
+//////////////////// CONFIG ////////////////////
+const char* ssid = "YOUR_WIFI_SSID";
+const char* password = "YOUR_WIFI_PSWD";
+
+const char* mqttServer = "192.168.1.10"; // MQTT broker IP (e.g., Raspberry Pi)
+const uint16_t mqttPort = 1883;
+const char* mqttUser = ""; // if any
+const char* mqttPass = ""; // if any
+
+const char* baseTopic = "concert";
+
+// Hardware pins
+#define LED_PIN    21
+#define NUM_LEDS   120
+#define RELAY1_PIN 16  // e.g., fog
+#define RELAY2_PIN 17  // e.g., confetti (safe pneumatic)
+/////////////////////////////////////////////////
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+Adafruit_NeoPixel strip(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+String clientId;
+
+int brightness = 128; // 0-255
+String currentMode = "off";
+unsigned long lastPatternMillis = 0;
+int beatFlash = 0;
+
+void setup_wifi() {
+  delay(10);
+  Serial.println();
+  Serial.print("Connecting to ");
+  Serial.println(ssid);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  int tries=0;
+  while (WiFi.status() != WL_CONNECTED && tries<30) {
+    delay(500);
+    Serial.print(".");
+    tries++;
+  }
+  Serial.println();
+  Serial.print("WiFi connected, IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+void callback(char* topic, byte* payload, unsigned int length) {
+  String msg;
+  for (unsigned int i=0;i<length;i++) msg += (char)payload[i];
+  String t = String(topic);
+  Serial.println("MQTT recv: " + t + " -> " + msg);
+
+  if (t == String(baseTopic) + "/lights/mode") {
+    currentMode = msg;
+    if (currentMode == "off") clearStrip();
+  } else if (t == String(baseTopic) + "/lights/brightness") {
+    brightness = constrain(msg.toInt(), 0, 255);
+    strip.setBrightness(brightness);
+    strip.show();
+  } else if (t == String(baseTopic) + "/effects/relay1") {
+    digitalWrite(RELAY1_PIN, msg == "on" ? HIGH : LOW);
+  } else if (t == String(baseTopic) + "/effects/relay2") {
+    digitalWrite(RELAY2_PIN, msg == "on" ? HIGH : LOW);
+  } else if (t == String(baseTopic) + "/lights/pattern") {
+    currentMode = msg; // e.g., "rainbow", "strobe", "fireworks", "pulse"
+  } else if (t == String(baseTopic) + "/music/beat") {
+    // external beat sync: a short pulse; we'll flash on beat
+    beatFlash = 3;
+  }
+}
+
+void reconnect() {
+  while (!client.connected()) {
+    Serial.print("Connecting to MQTT...");
+    if (client.connect(clientId.c_str(), mqttUser, mqttPass)) {
+      Serial.println("connected");
+      client.subscribe((String(baseTopic) + "/#").c_str());
+    } else {
+      Serial.print("failed, rc=");
+      Serial.print(client.state());
+      Serial.println(" retry in 2s");
+      delay(2000);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  clientId = "esp32-" + String(random(0xffff), HEX);
+  setup_wifi();
+  client.setServer(mqttServer, mqttPort);
+  client.setCallback(callback);
+
+  pinMode(RELAY1_PIN, OUTPUT);
+  pinMode(RELAY2_PIN, OUTPUT);
+  digitalWrite(RELAY1_PIN, LOW);
+  digitalWrite(RELAY2_PIN, LOW);
+
+  strip.begin();
+  strip.setBrightness(brightness);
+  strip.show();
+}
+
+void loop() {
+  if (!client.connected()) reconnect();
+  client.loop();
+
+  unsigned long now = millis();
+
+  if (currentMode == "off") {
+    // nothing
+  } else if (currentMode == "solid_red") {
+    fillColor(strip.Color(255,0,0));
+  } else if (currentMode == "solid_blue") {
+    fillColor(strip.Color(0,0,255));
+  } else if (currentMode == "rainbow") {
+    rainbowCycle();
+  } else if (currentMode == "strobe") {
+    if ((now/100) % 2 == 0) fillColor(strip.Color(255,255,255)); else clearStrip();
+  } else if (currentMode == "fireworks") {
+    // simulated fireworks: random bright bursts that fade
+    if (now - lastPatternMillis > 50) {
+      lastPatternMillis = now;
+      fireworksStep();
+    }
+  } else if (currentMode == "pulse") {
+    int v = (sin(now/500.0) * 0.5 + 0.5) * brightness;
+    strip.setBrightness(v);
+    fillColor(strip.Color(255,140,0));
+  }
+
+  if (beatFlash > 0) {
+    // quick beat flash overlay
+    for (int i=0;i<min(8, NUM_LEDS);i++) strip.setPixelColor(i, strip.Color(255,255,255));
+    strip.show();
+    beatFlash--;
+  }
+
+  delay(10);
+}
+
+void fillColor(uint32_t c) {
+  for (int i=0;i<NUM_LEDS;i++) strip.setPixelColor(i, c);
+  strip.show();
+}
+
+void clearStrip() {
+  for (int i=0;i<NUM_LEDS;i++) strip.setPixelColor(i, 0);
+  strip.show();
+}
+
+void rainbowCycle() {
+  static uint16_t j = 0;
+  for (uint16_t i = 0; i < strip.numPixels(); i++) {
+    strip.setPixelColor(i, Wheel(((i * 256 / strip.numPixels()) + j) & 255));
+  }
+  strip.show();
+  j++;
+}
+
+uint32_t Wheel(byte WheelPos) {
+  WheelPos = 255 - WheelPos;
+  if(WheelPos < 85) {
+   return strip.Color(255 - WheelPos * 3, 0, WheelPos * 3);
+  }
+  if(WheelPos < 170) {
+   WheelPos -= 85;
+   return strip.Color(0, WheelPos * 3, 255 - WheelPos * 3);
+  }
+  WheelPos -= 170;
+  return strip.Color(WheelPos * 3, 255 - WheelPos * 3, 0);
+}
+
+// Simple fireworks algorithm state
+#define MAX_SPARKS 12
+struct Spark { int pos; int hue; int life; } sparks[MAX_SPARKS];
+
+void fireworksStep() {
+  // decay existing sparks
+  for (int i=0;i<MAX_SPARKS;i++){
+    if (sparks[i].life > 0) {
+      sparks[i].life--;
+      int brightnessFactor = sparks[i].life * 3;
+      strip.setPixelColor(sparks[i].pos, Wheel(sparks[i].hue));
+      // fade by reducing color value - approximate
+      uint32_t c = strip.getPixelColor(sparks[i].pos);
+      // leave as is; pixels will be overwritten when new ones drawn
+    } else {
+      // random chance to spawn new spark
+      if (random(0,1000) < 20) {
+        sparks[i].pos = random(0, NUM_LEDS);
+        sparks[i].hue = random(0,255);
+        sparks[i].life = random(8,40);
+        strip.setPixelColor(sparks[i].pos, Wheel(sparks[i].hue));
+      } else {
+        // small global decay
+        uint32_t c = strip.getPixelColor(i%NUM_LEDS);
+        // fade pixel
+        uint8_t r = (c >> 16) & 0xFF;
+        uint8_t g = (c >> 8) & 0xFF;
+        uint8_t b = c & 0xFF;
+        r = (uint8_t)(r * 0.9);
+        g = (uint8_t)(g * 0.9);
+        b = (uint8_t)(b * 0.9);
+        strip.setPixelColor(i%NUM_LEDS, strip.Color(r,g,b));
+      }
+    }
+  }
+  strip.show();
+}
